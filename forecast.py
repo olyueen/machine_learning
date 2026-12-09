@@ -19,6 +19,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVR
 
 ROOT = Path(__file__).resolve().parent
+OTHER_METHODS = ROOT / "other_methods"
 SYMBOLS = ("NVDA", "MU", "INTC")
 SMOOTHING_WEIGHTS = (0.1, 0.3, 0.5, 0.7, 0.9, 1.0)
 # Tune these fixed Holt settings before comparing methods on later training dates.
@@ -73,6 +74,7 @@ def fetch_prices(symbol, start, end):
 
 
 def write_table(path, columns, rows):
+    path.parent.mkdir(exist_ok=True)
     tmp = path.with_suffix(".tmp")
     with tmp.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
@@ -844,7 +846,8 @@ def print_daily_comparison(required, optional, prices):
                   f"{actual_text:>12}  {required_pct:>12}  {optional_pct:>12}  {winner}")
 
 
-def run(optional=False, *, prices=None, previous_required=False):
+def run(optional=False, *, prices=None, previous_required=False, experiments=False):
+    comparisons = optional and experiments
     if optional and previous_required:
         raise ValueError("The course model comparison is for the required task")
     label = "選做題" if optional else "必做題"
@@ -875,7 +878,7 @@ def run(optional=False, *, prices=None, previous_required=False):
     five_day_75_trials = []
     learned_window_trials = []
     late_weight_trials = []
-    if optional:
+    if comparisons:
         with (ROOT / "optional_svr_tuning.csv").open(encoding="utf8", newline="") as stream:
             saved_svr = list(csv.DictReader(stream))
     training_prices = {s: np.array([prices[s][d] for d in train_dates]) for s in SYMBOLS}
@@ -899,12 +902,15 @@ def run(optional=False, *, prices=None, previous_required=False):
                        for days in (3, 5, 7)}
         late_cut = nonoverlap_cuts.start + 7
         all_cuts = sorted(set(cuts).union(nonoverlap_cuts, *window_cuts.values(), [late_cut]))
+        if not comparisons:
+            all_cuts = [nonoverlap_cuts.start, nonoverlap_cuts.start + 2, nonoverlap_cuts.start + 4, late_cut]
         pooled_prefix = {
             cut: pooled_svr_paths({s: y[:cut] for s, y in training_prices.items()},
                                   {s: x[:cut] for s, x in all_features.items()}, len(dates))
             for cut in all_cuts
         }
     candidates = ("naive", "holt_damped", *ML_MODELS, "pooled_svr", *BAR_MODELS) if optional else MODELS
+    output_dir = OTHER_METHODS if previous_required else ROOT
     prefix = "optional_" if optional else ""
     if previous_required:
         candidates = PREVIOUS_COURSE_MODELS
@@ -928,7 +934,8 @@ def run(optional=False, *, prices=None, previous_required=False):
                   f"多步 RMSE {scores[single_model]:.4f} USD。")
         winner = single_model
         if optional:
-            weights, weighted_path, _ = fit_ensemble(fold_errors, paths, sizes, len(train_dates), len(dates))
+            if comparisons:
+                weights, weighted_path, _ = fit_ensemble(fold_errors, paths, sizes, len(train_dates), len(dates))
             feature_sets = {"close": all_features[symbol], "ohlcv": bar_features[symbol]}
             fitted_by_cut = {
                 cut: fit_stage_candidates(
@@ -936,115 +943,119 @@ def run(optional=False, *, prices=None, previous_required=False):
                     pooled_prefix[cut][symbol], len(dates))
                 for cut in all_cuts
             }
-            staged_path, staged_rows = two_stage_forecast(training_prices[symbol], feature_sets,
-                                                         fitted_by_cut[split], pooled[symbol], split, len(dates))
-            two_stage_trials.extend([symbol, train_dates[split-1], train_dates[split], train_dates[-1], *row]
-                                    for row in staged_rows)
-            for row in staged_rows:
-                if row[2] == 1:
-                    print(f"{symbol} 兩階段回測：至少 {row[0]} 日，前段選 {row[1]} 段，後段 MAPE "
-                          f"{row[-2]:.4f}%{'（入選）' if row[-1] else ''}")
-            tuned_path, mape_tuned_path = frozen_svr_paths(
-                training_prices[symbol], {"rbf_svr": all_features[symbol], "bars_svr": bar_features[symbol]},
-                [row for row in saved_svr if row["ticker"] == symbol], len(dates),
-            )
+            if comparisons:
+                staged_path, staged_rows = two_stage_forecast(training_prices[symbol], feature_sets,
+                                                             fitted_by_cut[split], pooled[symbol], split, len(dates))
+                two_stage_trials.extend([symbol, train_dates[split-1], train_dates[split], train_dates[-1], *row]
+                                        for row in staged_rows)
+                for row in staged_rows:
+                    if row[2] == 1:
+                        print(f"{symbol} 兩階段回測：至少 {row[0]} 日，前段選 {row[1]} 段，後段 MAPE "
+                              f"{row[-2]:.4f}%{'（入選）' if row[-1] else ''}")
+                tuned_path, mape_tuned_path = frozen_svr_paths(
+                    training_prices[symbol], {"rbf_svr": all_features[symbol], "bars_svr": bar_features[symbol]},
+                    [row for row in saved_svr if row["ticker"] == symbol], len(dates),
+                )
             xgb_path, xgb_mape, trials, xgb_errors = tune_xgboost(
                 training_prices[symbol], feature_sets, sizes, len(dates)
             )
             xgb_trials.extend([symbol, *trial] for trial in trials)
-            single_mape = cv_mapes[single_model]
-            if xgb_mape < single_mape:
-                selected_model, selected_path = "xgboost", xgb_path
-            else:
-                selected_model, selected_path = single_model, paths[single_model]
+            if comparisons:
+                single_mape = cv_mapes[single_model]
+                if xgb_mape < single_mape:
+                    selected_model, selected_path = "xgboost", xgb_path
+                else:
+                    selected_model, selected_path = single_model, paths[single_model]
             pair_errors = {single_model: fold_errors[single_model], "xgboost": xgb_errors}
             pair_paths = {single_model: paths[single_model], "xgboost": xgb_path}
-            pair_weights, pair_path, pair_mape = fit_ensemble(
-                pair_errors, pair_paths, sizes, len(train_dates), len(dates))
-            model_choices.append([symbol, single_model, single_mape, xgb_mape, selected_model,
-                                  pair_weights[single_model], pair_weights["xgboost"], pair_mape])
-            segmented_path = np.empty(len(dates))
-            for segment in np.array_split(np.arange(len(dates)), 3):
-                start, stop = int(segment[0]), int(segment[-1]) + 1
-                interval = slice(start, stop)
-                segment_weights, segment_path, segment_mape = fit_ensemble(
-                    pair_errors, pair_paths, sizes, len(train_dates), len(dates), lead_slice=interval)
-                segmented_path[interval] = segment_path
-                segment_choices.append([symbol, start + 1, stop, single_model,
-                                        segment_weights[single_model], segment_weights["xgboost"], segment_mape])
+            if comparisons:
+                pair_weights, pair_path, pair_mape = fit_ensemble(
+                    pair_errors, pair_paths, sizes, len(train_dates), len(dates))
+                model_choices.append([symbol, single_model, single_mape, xgb_mape, selected_model,
+                                      pair_weights[single_model], pair_weights["xgboost"], pair_mape])
+                segmented_path = np.empty(len(dates))
+                for segment in np.array_split(np.arange(len(dates)), 3):
+                    start, stop = int(segment[0]), int(segment[-1]) + 1
+                    interval = slice(start, stop)
+                    segment_weights, segment_path, segment_mape = fit_ensemble(
+                        pair_errors, pair_paths, sizes, len(train_dates), len(dates), lead_slice=interval)
+                    segmented_path[interval] = segment_path
+                    segment_choices.append([symbol, start + 1, stop, single_model,
+                                            segment_weights[single_model], segment_weights["xgboost"], segment_mape])
             minimum_results = {
                 minimum: compare_segment_counts(pair_errors, pair_paths, sizes, len(train_dates),
                                                 len(dates), min_segment_days=minimum)
                 for minimum in (1, 2, 3)
             }
-            rolling_paths = {}
-            five_day_errors = {}
-            for label, fold_cuts, days, output in (
-                    ("重疊五日", cuts, validation_days, rolling_trials),
-                    ("不重疊三日", nonoverlap_cuts, 3, nonoverlap_trials)):
-                minimum, mean_scores, trials = score_rolling_windows(
-                    symbol, training_prices[symbol], train_dates, fitted_by_cut, fold_cuts, days,
-                    errors_by_date=five_day_errors if days == validation_days else None)
-                output.extend(trials)
-                plans, _, count = minimum_results[minimum]
-                rolling_paths[days] = np.concatenate([p[3] for p in plans[count]])
-                print(f"{symbol} {label}回測平均 MAPE：" + "、".join(
-                    f"至少 {m} 日 {score:.4f}%" for m, score in mean_scores.items()
-                ) + f"；選至少 {minimum} 日，全訓練期重估後共 {count} 段。")
-            rolling_path, nonoverlap_path = rolling_paths[validation_days], rolling_paths[3]
-            date_paths = []
-            for lead_power, label, output in ((0, "同日等權", date_weighted_trials),
-                                              (-1, "同日依天期倒數加權", inverse_lead_trials),
-                                              (1, "同日依天期正比加權", long_lead_trials)):
-                minimum, date_scores, date_rows = select_by_date(symbol, five_day_errors, lead_power=lead_power)
-                output.extend(date_rows)
-                plans, _, count = minimum_results[minimum]
-                date_paths.append(np.concatenate([segment[3] for segment in plans[count]]))
-                print(f"{symbol} 重疊五日按日期等權 MAPE（{label}）：" + "、".join(
-                    f"至少 {m} 日 {score:.4f}%" for m, score in date_scores.items()
-                ) + f"；選至少 {minimum} 日，全訓練期重估後共 {count} 段。")
-            date_weighted_path, inverse_lead_path, long_lead_path = date_paths
-            selected_paths = []
-            for equal_windows, label, output in ((False, "日期等權", window_trials),
-                                                  (True, "視窗等權", equal_window_trials)):
-                (days, minimum), window_scores, window_rows = select_window_length(
-                    symbol, training_prices[symbol], train_dates, fitted_by_cut, window_cuts,
-                    equal_windows=equal_windows)
-                output.extend(window_rows)
-                if equal_windows:
-                    fold_means_by_minimum = {
-                        m: [window_scores[days, m] for days in (3, 5, 7)] for m in minimum_results
-                    }
-                plans, _, count = minimum_results[minimum]
-                selected_paths.append(np.concatenate([segment[3] for segment in plans[count]]))
-                print(f"{symbol} 訓練期選 {days} 天視窗、每段至少 {minimum} 天，"
-                      f"{label} MAPE {window_scores[days, minimum]:.4f}%，最終 {count} 段。")
-            window_path, equal_window_path = selected_paths
-            length_paths = []
-            for label, length_weights, output in (
-                    ("三種視窗長度等權", (1, 1, 1), equal_length_trials),
-                    ("五天視窗占半", (0.25, 0.5, 0.25), half_five_day_trials),
-                    ("五天視窗占 75%", (0.125, 0.75, 0.125), five_day_75_trials)):
-                length_means = {m: np.average(values, weights=length_weights)
-                                for m, values in fold_means_by_minimum.items()}
-                length_minimum = min(length_means, key=lambda m: (round(length_means[m], 10), -m))
-                for m, score in length_means.items():
-                    output.append([symbol, m, *fold_means_by_minimum[m], score, int(m == length_minimum)])
-                plans, _, count = minimum_results[length_minimum]
-                length_paths.append(np.concatenate([segment[3] for segment in plans[count]]))
-                print(f"{symbol} {label} MAPE：" + "、".join(
-                    f"至少 {m} 日 {score:.4f}%" for m, score in length_means.items()
-                ) + f"，選至少 {length_minimum} 日，最終 {count} 段。")
-            equal_length_path, half_five_day_path, five_day_75_path = length_paths
-            (best_minimum, five_pct), joint_scores = select_five_day_weight(fold_means_by_minimum)
-            plans, _, count = minimum_results[best_minimum]
-            learned_window_path = np.concatenate([segment[3] for segment in plans[count]])
-            for (m, pct), score in joint_scores.items():
-                side_pct = (100 - pct) / 2
-                learned_window_trials.append([symbol, m, side_pct, pct, side_pct, *fold_means_by_minimum[m],
-                                              score, int((m, pct) == (best_minimum, five_pct))])
-            print(f"{symbol} 訓練期選 5 天視窗權重 {five_pct}%，3 天和 7 天各 {(100-five_pct)/2:g}%，"
-                  f"每段至少 {best_minimum} 天，加權 MAPE {joint_scores[best_minimum, five_pct]:.4f}%。")
+            if comparisons:
+                rolling_paths = {}
+                five_day_errors = {}
+                for label, fold_cuts, days, output in (
+                        ("重疊五日", cuts, validation_days, rolling_trials),
+                        ("不重疊三日", nonoverlap_cuts, 3, nonoverlap_trials)):
+                    minimum, mean_scores, trials = score_rolling_windows(
+                        symbol, training_prices[symbol], train_dates, fitted_by_cut, fold_cuts, days,
+                        errors_by_date=five_day_errors if days == validation_days else None)
+                    output.extend(trials)
+                    plans, _, count = minimum_results[minimum]
+                    rolling_paths[days] = np.concatenate([p[3] for p in plans[count]])
+                    print(f"{symbol} {label}回測平均 MAPE：" + "、".join(
+                        f"至少 {m} 日 {score:.4f}%" for m, score in mean_scores.items()
+                    ) + f"；選至少 {minimum} 日，全訓練期重估後共 {count} 段。")
+                rolling_path, nonoverlap_path = rolling_paths[validation_days], rolling_paths[3]
+                date_paths = []
+                for lead_power, label, output in ((0, "同日等權", date_weighted_trials),
+                                                  (-1, "同日依天期倒數加權", inverse_lead_trials),
+                                                  (1, "同日依天期正比加權", long_lead_trials)):
+                    minimum, date_scores, date_rows = select_by_date(symbol, five_day_errors, lead_power=lead_power)
+                    output.extend(date_rows)
+                    plans, _, count = minimum_results[minimum]
+                    date_paths.append(np.concatenate([segment[3] for segment in plans[count]]))
+                    print(f"{symbol} 重疊五日按日期等權 MAPE（{label}）：" + "、".join(
+                        f"至少 {m} 日 {score:.4f}%" for m, score in date_scores.items()
+                    ) + f"；選至少 {minimum} 日，全訓練期重估後共 {count} 段。")
+                date_weighted_path, inverse_lead_path, long_lead_path = date_paths
+                selected_paths = []
+                for equal_windows, label, output in ((False, "日期等權", window_trials),
+                                                      (True, "視窗等權", equal_window_trials)):
+                    (days, minimum), window_scores, window_rows = select_window_length(
+                        symbol, training_prices[symbol], train_dates, fitted_by_cut, window_cuts,
+                        equal_windows=equal_windows)
+                    output.extend(window_rows)
+                    if equal_windows:
+                        fold_means_by_minimum = {
+                            m: [window_scores[days, m] for days in (3, 5, 7)] for m in minimum_results
+                        }
+                    plans, _, count = minimum_results[minimum]
+                    selected_paths.append(np.concatenate([segment[3] for segment in plans[count]]))
+                    print(f"{symbol} 訓練期選 {days} 天視窗、每段至少 {minimum} 天，"
+                          f"{label} MAPE {window_scores[days, minimum]:.4f}%，最終 {count} 段。")
+                window_path, equal_window_path = selected_paths
+                length_paths = []
+                for label, length_weights, output in (
+                        ("三種視窗長度等權", (1, 1, 1), equal_length_trials),
+                        ("五天視窗占半", (0.25, 0.5, 0.25), half_five_day_trials),
+                        ("五天視窗占 75%", (0.125, 0.75, 0.125), five_day_75_trials)):
+                    length_means = {m: np.average(values, weights=length_weights)
+                                    for m, values in fold_means_by_minimum.items()}
+                    length_minimum = min(length_means, key=lambda m: (round(length_means[m], 10), -m))
+                    for m, score in length_means.items():
+                        output.append([symbol, m, *fold_means_by_minimum[m], score, int(m == length_minimum)])
+                    plans, _, count = minimum_results[length_minimum]
+                    length_paths.append(np.concatenate([segment[3] for segment in plans[count]]))
+                    print(f"{symbol} {label} MAPE：" + "、".join(
+                        f"至少 {m} 日 {score:.4f}%" for m, score in length_means.items()
+                    ) + f"，選至少 {length_minimum} 日，最終 {count} 段。")
+                equal_length_path, half_five_day_path, five_day_75_path = length_paths
+                (best_minimum, five_pct), joint_scores = select_five_day_weight(fold_means_by_minimum)
+                plans, _, count = minimum_results[best_minimum]
+                learned_window_path = np.concatenate([segment[3] for segment in plans[count]])
+                for (m, pct), score in joint_scores.items():
+                    side_pct = (100 - pct) / 2
+                    learned_window_trials.append([symbol, m, side_pct, pct, side_pct, *fold_means_by_minimum[m],
+                                                  score, int((m, pct) == (best_minimum, five_pct))])
+                print(f"{symbol} 訓練期選 5 天視窗權重 {five_pct}%，3 天和 7 天各 {(100-five_pct)/2:g}%，"
+                      f"每段至少 {best_minimum} 天，加權 MAPE {joint_scores[best_minimum, five_pct]:.4f}%。")
             late_pct, late_minimum, late_mape, late_rows = select_weight_on_later_dates(
                 symbol, training_prices[symbol], train_dates, fitted_by_cut, nonoverlap_cuts.start, late_cut)
             late_weight_trials.extend(late_rows)
@@ -1054,20 +1065,22 @@ def run(optional=False, *, prices=None, previous_required=False):
             paths[winner] = late_weight_path
             print(f"{symbol} 前後段選權重：5 天占 {late_pct}%，3 天與 7 天各占 {(100-late_pct)/2:g}%，"
                   f"每段至少 {late_minimum} 天，共同後段 MAPE {late_mape:.4f}%。")
-            partitions, count_scores, chosen_count = minimum_results[1]
-            adaptive_path = np.concatenate([segment[3] for segment in partitions[3]])
-            previous_count = min((k for k in count_scores if k <= 4), key=lambda k: (count_scores[k], k))
-            count_path = np.concatenate([segment[3] for segment in partitions[previous_count]])
-            expanded_path = np.concatenate([segment[3] for segment in partitions[chosen_count]])
-            two_day_partitions, _, two_day_count = minimum_results[2]
-            two_day_path = np.concatenate([segment[3] for segment in two_day_partitions[two_day_count]])
+            if comparisons:
+                partitions, count_scores, chosen_count = minimum_results[1]
+                adaptive_path = np.concatenate([segment[3] for segment in partitions[3]])
+                previous_count = min((k for k in count_scores if k <= 4), key=lambda k: (count_scores[k], k))
+                count_path = np.concatenate([segment[3] for segment in partitions[previous_count]])
+                expanded_path = np.concatenate([segment[3] for segment in partitions[chosen_count]])
+                two_day_partitions, _, two_day_count = minimum_results[2]
+                two_day_path = np.concatenate([segment[3] for segment in two_day_partitions[two_day_count]])
             # The rounded CV score and segment count are the first two tie-break keys.
             best_minimum = min((losses[count], count, -minimum)
                                for minimum, (_, losses, count) in minimum_results.items())
             best_loss, best_count, negative_minimum = best_minimum
             selected_minimum = -negative_minimum
-            best_plan = minimum_results[selected_minimum][0][best_count]
-            minimum_path = np.concatenate([segment[3] for segment in best_plan])
+            if comparisons:
+                best_plan = minimum_results[selected_minimum][0][best_count]
+                minimum_path = np.concatenate([segment[3] for segment in best_plan])
             for minimum, (plans, losses, selected) in minimum_results.items():
                 for count, partition in plans.items():
                     for start, stop, segment_weights, _, segment_mape in partition:
@@ -1081,16 +1094,18 @@ def run(optional=False, *, prices=None, previous_required=False):
                         minimum_trials.append([*trial, minimum, int(minimum == selected_minimum and count == best_count)])
                         if minimum == 1 and count == 3:
                             adaptive_choices.append(segment_row)
-                print(f"{symbol} 每段至少 {minimum} 日的訓練期回測 MAPE：" + "、".join(
-                    f"{count} 段 {score:.4f}%" for count, score in losses.items()
-                ) + f"，選 {selected} 段。", flush=True)
-            print(f"{symbol} 選定每段至少 {selected_minimum} 日，共 {best_count} 段，回測 MAPE {best_loss:.4f}%。")
+                if comparisons:
+                    print(f"{symbol} 每段至少 {minimum} 日的訓練期回測 MAPE：" + "、".join(
+                        f"{count} 段 {score:.4f}%" for count, score in losses.items()
+                    ) + f"，選 {selected} 段。", flush=True)
+            if comparisons:
+                print(f"{symbol} 選定每段至少 {selected_minimum} 日，共 {best_count} 段，回測 MAPE {best_loss:.4f}%。")
         selected_prices[symbol] = dict(zip(dates, paths[winner], strict=True))
         for model in candidates:
             scored_late = optional or model in finalists
             origins = "|".join(str(train_dates[n - 1]) for n in sizes) if scored_late else ""
             if optional:
-                audit = [weights.get(model, 0.0)]
+                audit = [weights.get(model, 0.0) if comparisons else ""]
             else:
                 tuning = model in HOLT_SETTINGS
                 audit = [f"{early_scores[model]:.4f}" if model in early_scores else "",
@@ -1118,7 +1133,10 @@ def run(optional=False, *, prices=None, previous_required=False):
                                    f"{long_lead_path[i]:.2f}", f"{window_path[i]:.2f}",
                                    f"{equal_window_path[i]:.2f}", f"{equal_length_path[i]:.2f}",
                                    f"{half_five_day_path[i]:.2f}", f"{five_day_75_path[i]:.2f}",
-                                   f"{learned_window_path[i]:.2f}", f"{late_weight_path[i]:.2f}"] if optional else [])])
+                                   f"{learned_window_path[i]:.2f}", f"{late_weight_path[i]:.2f}"] if comparisons else [])])
+            if optional and not comparisons:
+                predictions[-1].extend([single_model, f"{paths[single_model][i]:.2f}", f"{xgb_path[i]:.2f}",
+                                        f"{late_weight_path[i]:.2f}"])
         if observed:
             fitted = paths[winner][observed_indices]
             mape = np.mean(np.abs((actual - fitted) / actual)) * 100
@@ -1126,85 +1144,97 @@ def run(optional=False, *, prices=None, previous_required=False):
                                rmse(actual, fitted), rmse(actual, paths["naive"][observed_indices]),
                                mape, 100 - mape])
             if optional:
-                for comparison_path in (weighted_path, tuned_path, mape_tuned_path, xgb_path,
+                if comparisons:
+                    component_paths = (weighted_path, tuned_path, mape_tuned_path, xgb_path,
                                         selected_path, pair_path, segmented_path, adaptive_path, count_path,
                                         expanded_path, two_day_path, minimum_path, staged_path, rolling_path,
                                         nonoverlap_path, date_weighted_path, inverse_lead_path, long_lead_path,
                                         window_path, equal_window_path, equal_length_path, half_five_day_path,
-                                        five_day_75_path, learned_window_path, late_weight_path, paths[single_model]):
+                                        five_day_75_path, learned_window_path, late_weight_path, paths[single_model])
+                else:
+                    component_paths = (xgb_path, late_weight_path, paths[single_model])
+                for comparison_path in component_paths:
                     scored = comparison_path[observed_indices]
                     accuracy = 100 - np.mean(np.abs((actual - scored) / actual)) * 100
                     evaluation[-1].extend((rmse(actual, scored), accuracy))
         graphics.append((symbol, history, winner, paths[winner], paths["naive"]))
-    write_table(ROOT / f"{prefix}forecast.csv", ["date", "ticker", "model", "forecast_usd", *candidates, "actual_usd", *(["single_model", "single_forecast_usd", "weighted_forecast_usd", "tuned_svr_forecast_usd", "mape_tuned_svr_forecast_usd", "xgboost_forecast_usd", "mape_selected_model", "mape_selected_forecast_usd", "pair_forecast_usd", "segmented_forecast_usd", "adaptive_forecast_usd", "selected_count_forecast_usd", "up_to_six_forecast_usd", "min_two_days_forecast_usd", "selected_minimum_forecast_usd", "two_stage_forecast_usd", "rolling_forecast_usd", "nonoverlap_forecast_usd", "date_weighted_forecast_usd", "inverse_lead_forecast_usd", "long_lead_forecast_usd", "selected_window_forecast_usd", "equal_window_forecast_usd", "equal_length_forecast_usd", "half_five_day_forecast_usd", "five_day_75_forecast_usd", "learned_window_forecast_usd", "late_weight_forecast_usd"] if optional else [])], predictions)
+    component_columns = ["single_model", "single_forecast_usd", "xgboost_forecast_usd", "late_weight_forecast_usd"] if optional else []
+    write_table(output_dir / f"{prefix}forecast.csv", ["date", "ticker", "model", "forecast_usd", *candidates, "actual_usd", *(["single_model", "single_forecast_usd", "weighted_forecast_usd", "tuned_svr_forecast_usd", "mape_tuned_svr_forecast_usd", "xgboost_forecast_usd", "mape_selected_model", "mape_selected_forecast_usd", "pair_forecast_usd", "segmented_forecast_usd", "adaptive_forecast_usd", "selected_count_forecast_usd", "up_to_six_forecast_usd", "min_two_days_forecast_usd", "selected_minimum_forecast_usd", "two_stage_forecast_usd", "rolling_forecast_usd", "nonoverlap_forecast_usd", "date_weighted_forecast_usd", "inverse_lead_forecast_usd", "long_lead_forecast_usd", "selected_window_forecast_usd", "equal_window_forecast_usd", "equal_length_forecast_usd", "half_five_day_forecast_usd", "five_day_75_forecast_usd", "learned_window_forecast_usd", "late_weight_forecast_usd"] if comparisons else component_columns)], predictions)
     audit_columns = ["ensemble_weight"] if optional else [
         "early_rmse_usd", "early_exclusion_reason", "selected_early_holt", "early_fold_origins",
         "early_horizon", "early_end", "late_start"]
-    write_table(ROOT / f"{prefix}training_validation.csv", ["ticker", "model", "cv_rmse_usd", "selected",
+    write_table(output_dir / f"{prefix}training_validation.csv", ["ticker", "model", "cv_rmse_usd", "selected",
                 "fold_origins", "horizon", "exclusion_reason", *audit_columns], selection)
     if optional:
-        rolling_columns = ["ticker", "cutoff", "validation_start", "validation_end", "min_segment_days",
-                     "segment_count", "first_lead", "last_lead", "single_model", "single_weight",
-                     "xgboost_weight", "xgb_features", "max_depth", "learning_rate", "n_estimators",
-                     "early_cv_mape_pct", "fold_mape_pct", "mean_fold_mape_pct", "selected"]
-        write_table(ROOT / "optional_rolling_trials.csv", rolling_columns, rolling_trials)
-        write_table(ROOT / "optional_nonoverlap_trials.csv", rolling_columns, nonoverlap_trials)
-        write_table(ROOT / "optional_date_weighted_trials.csv",
-                    ["ticker", "min_segment_days", "validation_date", "forecast_count", "daily_mape_pct",
-                     "date_weighted_mape_pct", "selected"], date_weighted_trials)
-        lead_columns = ["ticker", "min_segment_days", "validation_date", "forecast_count", "daily_mape_pct",
-                        "cutoff", "lead_trading_days", "absolute_pct_error", "within_date_weight",
-                        "date_weighted_mape_pct", "selected"]
-        write_table(ROOT / "optional_inverse_lead_trials.csv", lead_columns, inverse_lead_trials)
-        write_table(ROOT / "optional_long_lead_trials.csv", lead_columns, long_lead_trials)
-        write_table(ROOT / "optional_window_length_trials.csv",
-                    ["ticker", "window_days", "window_count", "min_segment_days", "validation_date",
-                     "forecast_count", "daily_mape_pct", "cv_mape_pct", "selected"], window_trials)
-        write_table(ROOT / "optional_equal_window_trials.csv",
-                    ["ticker", "window_days", "window_count", "min_segment_days", "cutoff",
-                     "validation_start", "validation_end", "fold_mape_pct", "mean_fold_mape_pct", "selected"],
-                    equal_window_trials)
-        write_table(ROOT / "optional_equal_length_trials.csv",
-                    ["ticker", "min_segment_days", "mean_3_day_mape_pct", "mean_5_day_mape_pct",
-                     "mean_7_day_mape_pct", "equal_length_mape_pct", "selected"], equal_length_trials)
-        weighted_length_columns = ["ticker", "min_segment_days", "mean_3_day_mape_pct", "mean_5_day_mape_pct",
-                                   "mean_7_day_mape_pct", "weighted_mape_pct", "selected"]
-        write_table(ROOT / "optional_half_five_day_trials.csv", weighted_length_columns, half_five_day_trials)
-        write_table(ROOT / "optional_five_day_75_trials.csv", weighted_length_columns, five_day_75_trials)
-        write_table(ROOT / "optional_learned_window_trials.csv",
-                    ["ticker", "min_segment_days", "weight_3_day_pct", "weight_5_day_pct", "weight_7_day_pct",
-                     *weighted_length_columns[2:]], learned_window_trials)
+        if comparisons:
+            rolling_columns = ["ticker", "cutoff", "validation_start", "validation_end", "min_segment_days",
+                         "segment_count", "first_lead", "last_lead", "single_model", "single_weight",
+                         "xgboost_weight", "xgb_features", "max_depth", "learning_rate", "n_estimators",
+                         "early_cv_mape_pct", "fold_mape_pct", "mean_fold_mape_pct", "selected"]
+            write_table(OTHER_METHODS / "optional_rolling_trials.csv", rolling_columns, rolling_trials)
+            write_table(OTHER_METHODS / "optional_nonoverlap_trials.csv", rolling_columns, nonoverlap_trials)
+            write_table(OTHER_METHODS / "optional_date_weighted_trials.csv",
+                        ["ticker", "min_segment_days", "validation_date", "forecast_count", "daily_mape_pct",
+                         "date_weighted_mape_pct", "selected"], date_weighted_trials)
+            lead_columns = ["ticker", "min_segment_days", "validation_date", "forecast_count", "daily_mape_pct",
+                            "cutoff", "lead_trading_days", "absolute_pct_error", "within_date_weight",
+                            "date_weighted_mape_pct", "selected"]
+            write_table(OTHER_METHODS / "optional_inverse_lead_trials.csv", lead_columns, inverse_lead_trials)
+            write_table(OTHER_METHODS / "optional_long_lead_trials.csv", lead_columns, long_lead_trials)
+            write_table(OTHER_METHODS / "optional_window_length_trials.csv",
+                        ["ticker", "window_days", "window_count", "min_segment_days", "validation_date",
+                         "forecast_count", "daily_mape_pct", "cv_mape_pct", "selected"], window_trials)
+            write_table(OTHER_METHODS / "optional_equal_window_trials.csv",
+                        ["ticker", "window_days", "window_count", "min_segment_days", "cutoff",
+                         "validation_start", "validation_end", "fold_mape_pct", "mean_fold_mape_pct", "selected"],
+                        equal_window_trials)
+            write_table(OTHER_METHODS / "optional_equal_length_trials.csv",
+                        ["ticker", "min_segment_days", "mean_3_day_mape_pct", "mean_5_day_mape_pct",
+                         "mean_7_day_mape_pct", "equal_length_mape_pct", "selected"], equal_length_trials)
+            weighted_length_columns = ["ticker", "min_segment_days", "mean_3_day_mape_pct", "mean_5_day_mape_pct",
+                                       "mean_7_day_mape_pct", "weighted_mape_pct", "selected"]
+            write_table(OTHER_METHODS / "optional_half_five_day_trials.csv", weighted_length_columns, half_five_day_trials)
+            write_table(OTHER_METHODS / "optional_five_day_75_trials.csv", weighted_length_columns, five_day_75_trials)
+            write_table(OTHER_METHODS / "optional_learned_window_trials.csv",
+                        ["ticker", "min_segment_days", "weight_3_day_pct", "weight_5_day_pct", "weight_7_day_pct",
+                         *weighted_length_columns[2:]], learned_window_trials)
         write_table(ROOT / "optional_late_weight_trials.csv",
                     ["ticker", "early_start", "early_end", "late_date", "weight_3_day_pct", "weight_5_day_pct",
                      "weight_7_day_pct", "early_min_segment_days", "early_3_day_mape_pct", "early_5_day_mape_pct",
                      "early_7_day_mape_pct", "early_weighted_mape_pct", "actual_usd", "prediction_usd",
                      "late_abs_pct_error", "late_mape_pct", "tied_best", "selected"], late_weight_trials)
-        write_table(ROOT / "optional_two_stage_trials.csv",
-                    ["ticker", "early_end", "late_start", "late_end", "min_segment_days", "segment_count",
-                     "first_lead", "last_lead", "single_model", "single_weight", "xgboost_weight",
-                     "xgb_features", "max_depth", "learning_rate", "n_estimators", "early_cv_mape_pct",
-                     "late_cv_mape_pct", "selected"], two_stage_trials)
+        if comparisons:
+            write_table(OTHER_METHODS / "optional_two_stage_trials.csv",
+                        ["ticker", "early_end", "late_start", "late_end", "min_segment_days", "segment_count",
+                         "first_lead", "last_lead", "single_model", "single_weight", "xgboost_weight",
+                         "xgb_features", "max_depth", "learning_rate", "n_estimators", "early_cv_mape_pct",
+                         "late_cv_mape_pct", "selected"], two_stage_trials)
         segment_columns = ["ticker", "first_lead", "last_lead", "single_model", "single_weight",
                            "xgboost_weight", "cv_mape_pct"]
-        write_table(ROOT / "optional_segment_weights.csv", segment_columns, segment_choices)
-        write_table(ROOT / "optional_adaptive_weights.csv", segment_columns, adaptive_choices)
+        if comparisons:
+            write_table(OTHER_METHODS / "optional_segment_weights.csv", segment_columns, segment_choices)
+            write_table(OTHER_METHODS / "optional_adaptive_weights.csv", segment_columns, adaptive_choices)
         trial_columns = [*segment_columns, "segment_count", "overall_cv_mape_pct", "selected"]
-        write_table(ROOT / "optional_segment_count_trials.csv", trial_columns, count_trials)
-        write_table(ROOT / "optional_min_two_days_trials.csv", trial_columns, two_day_trials)
+        if comparisons:
+            write_table(OTHER_METHODS / "optional_segment_count_trials.csv", trial_columns, count_trials)
+            write_table(OTHER_METHODS / "optional_min_two_days_trials.csv", trial_columns, two_day_trials)
         write_table(ROOT / "optional_minimum_length_trials.csv",
                     [*trial_columns[:-1], "selected_within_minimum", "min_segment_days", "selected"],
                     minimum_trials)
-        write_table(ROOT / "optional_model_selection.csv",
-                    ["ticker", "single_model", "single_cv_mape_pct", "xgboost_cv_mape_pct", "selected_model",
-                     "pair_single_weight", "pair_xgboost_weight", "pair_cv_mape_pct"],
-                    model_choices)
+        if comparisons:
+            write_table(ROOT / "optional_model_selection.csv",
+                        ["ticker", "single_model", "single_cv_mape_pct", "xgboost_cv_mape_pct", "selected_model",
+                         "pair_single_weight", "pair_xgboost_weight", "pair_cv_mape_pct"],
+                        model_choices)
         write_table(ROOT / "optional_xgboost_tuning.csv",
                     ["ticker", "features", "max_depth", "learning_rate", "n_estimators",
                      "cv_rmse_usd", "cv_mape_pct", "selected"], xgb_trials)
     if evaluation:
         means = np.mean([r[5:] for r in evaluation], axis=0)
         evaluation.append(["AVERAGE", "", *evaluation[0][2:5], *means])
-    write_table(ROOT / f"{prefix}metrics.csv", ["ticker", "model", "observed_through", "scored_days", "total_days",
+    component_metrics = [f"{model}_{metric}" for model in ("xgboost", "late_weight", "single")
+                         for metric in ("rmse_usd", "accuracy_pct")] if optional else []
+    write_table(output_dir / f"{prefix}metrics.csv", ["ticker", "model", "observed_through", "scored_days", "total_days",
                                       "rmse_usd", "naive_rmse_usd", "mape_pct", "accuracy_proxy_pct",
                                       *(["weighted_rmse_usd", "weighted_accuracy_pct", "tuned_rmse_usd",
                                          "tuned_accuracy_pct", "mape_tuned_rmse_usd", "mape_tuned_accuracy_pct",
@@ -1230,11 +1260,11 @@ def run(optional=False, *, prices=None, previous_required=False):
                                          "five_day_75_rmse_usd", "five_day_75_accuracy_pct",
                                          "learned_window_rmse_usd", "learned_window_accuracy_pct",
                                          "late_weight_rmse_usd", "late_weight_accuracy_pct",
-                                         "single_rmse_usd", "single_accuracy_pct"] if optional else [])],
+                                         "single_rmse_usd", "single_accuracy_pct"] if comparisons else component_metrics)],
                 ([*r[:5], *(f"{v:.4f}" for v in r[5:])] for r in evaluation))
-    plot(graphics, dates, train_dates, ROOT / f"{prefix}forecast.png")
+    plot(graphics, dates, train_dates, output_dir / f"{prefix}forecast.png")
     print_evaluation(evaluation)
-    if optional:
+    if comparisons:
         print("訓練期逐檔選模（回測 MAPE 越低越好）")
         print("股票     原單一模型     單一模型 MAPE   XGBoost MAPE   選中模型     單一權重    XGB 權重    雙模型 MAPE")
         for symbol, single_model, single_mape, xgb_mape, selected_model, w_single, w_xgb, pair_mape in model_choices:
@@ -1249,7 +1279,7 @@ def run(optional=False, *, prices=None, previous_required=False):
             print("股票     預測交易日     原單一權重    XGBoost 權重    分段 MAPE")
             for symbol, first, last, _, w_single, w_xgb, cv_mape in choices:
                 print(f"{symbol:<8} {first:2d}–{last:<2d}         {w_single:9.2%}      {w_xgb:9.2%}     {cv_mape:8.2f}%")
-    if optional and evaluation:
+    if comparisons and evaluation:
         print("選做題準確度比較")
         print("股票      預設(前後段選權重)   多模型加權   RMSE 調參     MAPE 調參      XGBoost     逐檔選模    雙模型加權    固定分界    三段選分界     1–4 段      1–6 段    每段至少兩日    自選最低段長    兩階段    重疊五日    不重疊三日    五日日期等權    近切點加權    長天期加權    自選視窗(日期等權)    自選視窗(視窗等權)    三種長度等權    五天視窗占半    五天視窗占75%    自選五日權重    原單一模型")
         for row in evaluation:
@@ -1321,13 +1351,13 @@ def compare_project_blend(prices, required, optional):
         average = np.mean([row[-1] for row in metrics])
         print(f"兩題加權三檔平均準確度 {average:.4f}%", flush=True)
         metrics.append(["AVERAGE", "", "", "", metrics[0][4], np.mean([row[-2] for row in metrics]), average])
-    write_table(ROOT / "project_blend_training_validation.csv",
+    write_table(OTHER_METHODS / "project_blend_training_validation.csv",
                 ["ticker", "origin", "target", "lead", "required_model", "optional_min_segment_days",
                  "required_forecast_usd", "optional_forecast_usd", "actual_usd"], validation)
-    write_table(ROOT / "project_blend_forecast.csv",
+    write_table(OTHER_METHODS / "project_blend_forecast.csv",
                 ["ticker", "date", "required_forecast_usd", "optional_forecast_usd", "forecast_usd", "actual_usd"],
                 predictions)
-    write_table(ROOT / "project_blend_metrics.csv", ["ticker", "required_weight", "optional_weight", "cv_mape_pct",
+    write_table(OTHER_METHODS / "project_blend_metrics.csv", ["ticker", "required_weight", "optional_weight", "cv_mape_pct",
                 "scored_days", "rmse_usd", "accuracy_proxy_pct"], metrics)
 
 
@@ -1340,9 +1370,9 @@ def split_fold_arrays(rows):
 
 
 def compare_split_project_blend(*, three_stages=False):
-    with (ROOT / "project_blend_training_validation.csv").open(encoding="utf8", newline="") as stream:
+    with (OTHER_METHODS / "project_blend_training_validation.csv").open(encoding="utf8", newline="") as stream:
         validation = list(csv.DictReader(stream))
-    with (ROOT / "project_blend_forecast.csv").open(encoding="utf8", newline="") as stream:
+    with (OTHER_METHODS / "project_blend_forecast.csv").open(encoding="utf8", newline="") as stream:
         forecasts = list(csv.DictReader(stream))
     metrics, predictions, audit = [], [], []
     stages = ("early", "middle", "late") if three_stages else ("early", "late")
@@ -1406,11 +1436,11 @@ def compare_split_project_blend(*, three_stages=False):
         average = np.mean([row[-1] for row in metrics])
         metrics.append(["AVERAGE", *([""] * (len(metrics[0]) - 4)), metrics[0][-3], np.mean([r[-2] for r in metrics]), average])
         print(f"{label}回測三檔平均準確度 {average:.4f}%", flush=True)
-    write_table(ROOT / f"{prefix}_training_validation.csv", ["ticker", "stage", "origin", "target", "lead",
+    write_table(OTHER_METHODS / f"{prefix}_training_validation.csv", ["ticker", "stage", "origin", "target", "lead",
                 "required_forecast_usd", "optional_forecast_usd", "actual_usd"], audit)
-    write_table(ROOT / f"{prefix}_forecast.csv", ["ticker", "date", "selected", "required_forecast_usd",
+    write_table(OTHER_METHODS / f"{prefix}_forecast.csv", ["ticker", "date", "selected", "required_forecast_usd",
                 "optional_forecast_usd", "forecast_usd", "actual_usd"], predictions)
-    write_table(ROOT / f"{prefix}_metrics.csv", ["ticker", "early_end", "early_required_weight",
+    write_table(OTHER_METHODS / f"{prefix}_metrics.csv", ["ticker", "early_end", "early_required_weight",
                 "early_optional_weight", "early_mape_pct", *score_columns, "selected", "required_weight", "optional_weight",
                 "scored_days", "rmse_usd", "accuracy_proxy_pct"], metrics)
 
@@ -1424,6 +1454,8 @@ if __name__ == "__main__":
                         help="Run only the advanced ML project. By default both projects run.")
     mode.add_argument("--split-blend-only", action="store_true",
                       help="Run the two- and three-stage comparisons using saved rolling and final forecast tables.")
+    mode.add_argument("--all-experiments", action="store_true",
+                      help="Also run the archived model comparisons and cross-project blends.")
     options = parser.parse_args()
     if options.split_blend_only and options.refresh_through:
         parser.error("Run the full forecast when refreshing prices.")
@@ -1437,10 +1469,12 @@ if __name__ == "__main__":
     else:
         prices = read_cache()
         required = run(prices=prices)
-        run(prices=prices, previous_required=True)
-        optional = run(optional=True, prices=prices)
+        if options.all_experiments:
+            run(prices=prices, previous_required=True)
+        optional = run(optional=True, prices=prices, experiments=options.all_experiments)
         print_daily_comparison(required, optional, prices)
-        compare_project_blend(prices, required, optional)
-        compare_split_project_blend()
-        compare_split_project_blend(three_stages=True)
+        if options.all_experiments:
+            compare_project_blend(prices, required, optional)
+            compare_split_project_blend()
+            compare_split_project_blend(three_stages=True)
 
