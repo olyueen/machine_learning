@@ -1,0 +1,4 @@
+ticker,single_model,single_cv_mape_pct,xgboost_cv_mape_pct,selected_model,pair_single_weight,pair_xgboost_weight,pair_cv_mape_pct
+NVDA,rbf_svr,17.483393983801623,15.533834013965722,xgboost,0.0,1.0,15.533824434028915
+MU,bars_svr,23.803913336727657,22.739863943729404,xgboost,0.0,1.0,22.739864299549915
+INTC,bars_svr,38.01639815913466,40.830649570434915,bars_svr,1.0,0.0,38.016128494391324

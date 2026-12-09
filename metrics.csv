@@ -1,0 +1,5 @@
+ticker,model,observed_through,scored_days,total_days,rmse_usd,naive_rmse_usd,mape_pct,accuracy_proxy_pct
+NVDA,ar2_change,2026-12-04,14,24,10.2175,15.3815,5.0913,94.9087
+MU,ar2_change,2026-12-04,14,24,80.3443,102.3385,9.9271,90.0729
+INTC,ar1_change,2026-12-04,14,24,3.8070,4.0189,5.7346,94.2654
+AVERAGE,,2026-12-04,14,24,31.4563,40.5796,6.9177,93.0823
